@@ -179,6 +179,7 @@ interface UpdatedConfigProperties {
 }
 
 export interface OSRelease {
+	platform: string;
 	hardware: string;
 	id: string;
 	version: string;
@@ -220,32 +221,39 @@ export async function getContainerProperties(options: {
 	remotePtyExec: PtyExecFunction;
 	remoteExecAsRoot: ExecFunction | undefined;
 	rootShellServer: ShellServer | undefined;
+	containerOs: string;
 }) {
-	let { params, createdAt, startedAt, remoteWorkspaceFolder, containerUser, containerGroup, containerEnv, remoteExec, remotePtyExec, remoteExecAsRoot, rootShellServer } = options;
+	let { params, createdAt, startedAt, remoteWorkspaceFolder, containerUser, containerGroup, containerEnv, remoteExec, remotePtyExec, remoteExecAsRoot, rootShellServer, containerOs } = options;
 	let shellServer: ShellServer;
 	if (rootShellServer && containerUser === 'root') {
 		shellServer = rootShellServer;
 	} else {
-		shellServer = await launch(remoteExec, params.output, params.sessionId);
+		params.output.write(`Launching shell server, platform:${containerOs}...`);
+		shellServer = await launch(remoteExec, params.output, params.sessionId, containerOs === 'windows' ? 'win32' : 'linux');
 	}
 	if (!containerEnv) {
-		const PATH = (await shellServer.exec('echo $PATH')).stdout.trim();
+		let PATH = undefined;
+		if (shellServer.platform === 'win32') {
+			PATH = (await shellServer.exec('echo %PATH%')).stdout.trim();
+		} else {
+			PATH = (await shellServer.exec('echo $PATH')).stdout.trim();
+		}
 		containerEnv = PATH ? { PATH } : {};
 	}
 	if (!containerUser) {
-		containerUser = await getUser(shellServer);
+		containerUser = await getUser(shellServer, containerOs);
 	}
 	if (!remoteExecAsRoot && containerUser === 'root') {
 		remoteExecAsRoot = remoteExec;
 	}
-	const osRelease = await getOSRelease(shellServer);
-	const passwdUser = await getUserFromPasswdDB(shellServer, containerUser);
+	const osRelease = await getOSRelease(shellServer, containerOs);
+	const passwdUser = containerOs !== 'windows' ? await getUserFromPasswdDB(shellServer, containerUser) : await getWindowsUser(shellServer, containerUser);
 	if (!passwdUser) {
 		params.output.write(toWarningText(`User ${containerUser} not found with 'getent passwd'.`));
 	}
 	const shell = await getUserShell(containerEnv, passwdUser);
 	const homeFolder = await getHomeFolder(shellServer, containerEnv, passwdUser);
-	const userDataFolder = getUserDataFolder(homeFolder, params);
+	const userDataFolder = getUserDataFolder(homeFolder, params, containerOs);
 	let rootShellServerP: Promise<ShellServer> | undefined;
 	if (rootShellServer) {
 		rootShellServerP = Promise.resolve(rootShellServer);
@@ -274,8 +282,12 @@ export async function getContainerProperties(options: {
 	return containerProperties;
 }
 
-export async function getUser(shellServer: ShellServer) {
-	return (await shellServer.exec('id -un')).stdout.trim();
+export async function getUser(shellServer: ShellServer, containerOs: string) {
+	if (containerOs === 'windows') {
+		return (await shellServer.exec('echo %USERNAME%')).stdout.trim();
+	} else {
+		return (await shellServer.exec('id -un')).stdout.trim();
+	}
 }
 
 export async function getHomeFolder(shellServer: ShellServer, containerEnv: NodeJS.ProcessEnv, passwdUser: PasswdUser | undefined) {
@@ -305,6 +317,18 @@ export async function getUserFromPasswdDB(shellServer: ShellServer, userNameOrId
 	return parseUserInPasswdDB(stdout);
 }
 
+export async function getWindowsUser(shellServer: ShellServer, userName: string) {
+	const { stdout } = await shellServer.exec('echo %USERPROFILE%', { logOutput: true });
+	return {
+		name: userName,
+		uid: '0',
+		gid: '0',
+		home: stdout.trim(),
+		shell: 'cmd.exe'
+	};
+}
+
+
 export interface PasswdUser {
 	name: string;
 	uid: string;
@@ -326,7 +350,10 @@ function parseUserInPasswdDB(etcPasswdLine: string): PasswdUser | undefined {
 	};
 }
 
-export function getUserDataFolder(homeFolder: string, params: ResolverParameters) {
+export function getUserDataFolder(homeFolder: string, params: ResolverParameters, containerOs: string) {
+	if (containerOs === 'windows') {
+		return path.win32.resolve(homeFolder, params.containerDataFolder || '.devcontainer');
+	}
 	return path.posix.resolve(homeFolder, params.containerDataFolder || '.devcontainer');
 }
 
@@ -335,12 +362,15 @@ export function getSystemVarFolder(params: ResolverParameters): string {
 }
 
 export async function setupInContainer(params: ResolverParameters, containerProperties: ContainerProperties, config: CommonDevContainerConfig, mergedConfig: CommonMergedDevContainerConfig, lifecycleCommandOriginMap: LifecycleHooksInstallMap) {
-	await patchEtcEnvironment(params, containerProperties);
-	await patchEtcProfile(params, containerProperties);
+	const platform = containerProperties.osRelease.platform;
+	if (platform !== 'windows') {
+		await patchEtcEnvironment(params, containerProperties);
+		await patchEtcProfile(params, containerProperties);
+	}
 	const computeRemoteEnv = params.computeExtensionHostEnv || params.lifecycleHook.enabled;
 	const updatedConfig = containerSubstitute(params.cliHost.platform, config.configFilePath, containerProperties.env, config);
 	const updatedMergedConfig = containerSubstitute(params.cliHost.platform, mergedConfig.configFilePath, containerProperties.env, mergedConfig);
-	const remoteEnv = computeRemoteEnv ? probeRemoteEnv(params, containerProperties, updatedMergedConfig) : Promise.resolve({});
+	const remoteEnv = (computeRemoteEnv && platform !== 'windows') ? probeRemoteEnv(params, containerProperties, updatedMergedConfig) : Promise.resolve({});
 	const secretsP = params.secretsP || Promise.resolve({});
 	if (params.lifecycleHook.enabled) {
 		await runLifecycleHooks(params, lifecycleCommandOriginMap, containerProperties, updatedMergedConfig, remoteEnv, secretsP, false);
@@ -408,40 +438,69 @@ export async function runLifecycleHooks(params: ResolverParameters, lifecycleHoo
 	return 'done';
 }
 
-export async function getOSRelease(shellServer: ShellServer) {
+export async function getOSRelease(shellServer: ShellServer, containerOs: string) {
+	const platform = containerOs;
 	let hardware = 'unknown';
 	let id = 'unknown';
 	let version = 'unknown';
-	try {
-		hardware = (await shellServer.exec('uname -m')).stdout.trim();
-		const { stdout } = await shellServer.exec('(cat /etc/os-release || cat /usr/lib/os-release) 2>/dev/null');
-		id = (stdout.match(/^ID=([^\u001b\r\n]*)/m) || [])[1] || 'notfound';
-		version = (stdout.match(/^VERSION_ID=([^\u001b\r\n]*)/m) || [])[1] || 'notfound';
-	} catch (err) {
-		console.error(err);
-		// Optimistically continue.
+	if (containerOs === 'linux') {
+		try {
+			hardware = (await shellServer.exec('uname -m')).stdout.trim();
+			const { stdout } = await shellServer.exec('(cat /etc/os-release || cat /usr/lib/os-release) 2>/dev/null');
+			id = (stdout.match(/^ID=([^\u001b\r\n]*)/m) || [])[1] || 'notfound';
+			version = (stdout.match(/^VERSION_ID=([^\u001b\r\n]*)/m) || [])[1] || 'notfound';
+		} catch (err) {
+			console.error(err);
+			// Optimistically continue.
+		}
+	} else {
+		try {
+			// architecture
+			hardware = (await shellServer.exec('echo %PROCESSOR_ARCHITECTURE%')).stdout.trim();
+
+			// system version output like: "Microsoft Windows [Version 10.0.20348.169]"
+			const { stdout } = await shellServer.exec('ver');
+			const match = stdout.match(/Version\s+([0-9.]+)/i);
+			version = match ? match[1] : 'notfound';
+			id = stdout.replace(/\r?\n/g, '').trim();
+		} catch (err) {
+			console.error(err);
+		}
 	}
-	return { hardware, id, version };
+
+	return { platform, hardware, id, version };
 }
 
 async function runPostCreateCommand(params: ResolverParameters, lifecycleCommandOriginMap: LifecycleHooksInstallMap, containerProperties: ContainerProperties, postCommandName: 'onCreateCommand' | 'updateContentCommand' | 'postCreateCommand', remoteEnv: Promise<Record<string, string>>, secrets: Promise<Record<string, string>>, rerun: boolean) {
-	const markerFile = path.posix.join(containerProperties.userDataFolder, `.${postCommandName}Marker`);
+	const platform = containerProperties.osRelease.platform;
+	const markerFile = platform !== 'windows' ? path.posix.join(containerProperties.userDataFolder, `.${postCommandName}Marker`) : path.win32.join(containerProperties.userDataFolder, `.${postCommandName}Marker`); 
 	const doRun = !!containerProperties.createdAt && await updateMarkerFile(containerProperties.shellServer, markerFile, containerProperties.createdAt) || rerun;
 	await runLifecycleCommands(params, lifecycleCommandOriginMap, containerProperties, postCommandName, remoteEnv, secrets, doRun);
 }
 
 async function runPostStartCommand(params: ResolverParameters, lifecycleCommandOriginMap: LifecycleHooksInstallMap, containerProperties: ContainerProperties, remoteEnv: Promise<Record<string, string>>, secrets: Promise<Record<string, string>>) {
-	const markerFile = path.posix.join(containerProperties.userDataFolder, '.postStartCommandMarker');
+	const platform = containerProperties.osRelease.platform;
+	const markerFile = platform !== 'windows' ? path.posix.join(containerProperties.userDataFolder, '.postStartCommandMarker') : path.win32.join(containerProperties.userDataFolder, '.postStartCommandMarker');
 	const doRun = !!containerProperties.startedAt && await updateMarkerFile(containerProperties.shellServer, markerFile, containerProperties.startedAt);
 	await runLifecycleCommands(params, lifecycleCommandOriginMap, containerProperties, 'postStartCommand', remoteEnv, secrets, doRun);
 }
 
 async function updateMarkerFile(shellServer: ShellServer, location: string, content: string) {
-	try {
-		await shellServer.exec(`mkdir -p '${path.posix.dirname(location)}' && CONTENT="$(cat '${location}' 2>/dev/null || echo ENOENT)" && [ "\${CONTENT:-${content}}" != '${content}' ] && echo '${content}' > '${location}'`);
-		return true;
-	} catch (err) {
-		return false;
+	if (shellServer.platform === 'win32') {
+		const dir = path.win32.dirname(location);
+		try {
+			await shellServer.exec(`mkdir "${dir}" 2>nul & echo ${content} > "${location}"`);
+			return true;
+		} catch (err) {
+			return false;
+		}
+	} else {
+		try {
+			await shellServer.exec(`mkdir -p '${path.posix.dirname(location)}' && CONTENT="$(cat '${location}' 2>/dev/null || echo ENOENT)" && [ "\${CONTENT:-${content}}" != '${content}' ] && echo '${content}' > '${location}'`);
+			return true;
+		} catch (err) {
+			return false;
+		}
 	}
 }
 

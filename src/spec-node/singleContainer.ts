@@ -389,12 +389,38 @@ export async function spawnDevContainer(params: DockerResolverParameters, config
 	);
 
 	const customEntrypoints = mergedConfig.entrypoints || [];
-	const entrypoint = ['--entrypoint', '/bin/sh'];
-	const cmd = ['-c', `echo Container started
+
+	let detectedImageOs = 'linux';
+	try {
+		const details = await imageDetails();
+		if (details && details.Os) {
+			detectedImageOs = details.Os;
+			common.output.write(`Detected image platform: ${detectedImageOs}/${details.Architecture}`, LogLevel.Debug);
+		}
+	} catch (e) {
+		common.output.write(`Warning: Unable to detect image OS, defaulting to 'linux'. Error: ${e}`, LogLevel.Warning);
+	}
+
+	// construct entrypoint by platform
+	let entrypoint: string[];
+	let cmd: string[];
+	if (detectedImageOs.toLowerCase() === 'windows') {
+		// windows
+		entrypoint = ['--entrypoint', 'cmd.exe'];
+		if (customEntrypoints.length > 0) {
+			cmd = ['/d', '/c', `echo Container started && ${customEntrypoints.join(' && ')} && ping -t localhost >nul`];
+		} else {
+			cmd = ['/d', '/c', `echo Container started && ping -t localhost >nul`];
+		}
+	} else {
+		// default to linux
+		entrypoint = ['--entrypoint', '/bin/sh'];
+		cmd = ['-c', `echo Container started
 trap "exit 0" 15
 ${customEntrypoints.join('\n')}
 exec "$@"
 while sleep 1 & wait $!; do :; done`, '-']; // `wait $!` allows for the `trap` to run (synchronous `sleep` would not).
+	}
 	const overrideCommand = mergedConfig.overrideCommand;
 	if (overrideCommand === false) {
 		const details = await imageDetails();

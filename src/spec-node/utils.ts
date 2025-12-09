@@ -355,7 +355,7 @@ export interface WorkspaceConfiguration {
 	workspaceFolder: string | undefined;
 }
 
-export async function getWorkspaceConfiguration(cliHost: CLIHost, workspace: Workspace | undefined, config: DevContainerConfig, mountWorkspaceGitRoot: boolean, output: Log, consistency?: BindMountConsistency): Promise<WorkspaceConfiguration> {
+export async function getWorkspaceConfiguration(cliHost: CLIHost, workspace: Workspace | undefined, config: DevContainerConfig, buildxPlatform: string | undefined, mountWorkspaceGitRoot: boolean, output: Log, consistency?: BindMountConsistency): Promise<WorkspaceConfiguration> {
 	if ('dockerComposeFile' in config) {
 		return {
 			workspaceFolder: getRemoteWorkspaceFolder(config),
@@ -365,12 +365,33 @@ export async function getWorkspaceConfiguration(cliHost: CLIHost, workspace: Wor
 	let { workspaceFolder, workspaceMount } = config;
 	if (workspace && (!workspaceFolder || !('workspaceMount' in config))) {
 		const hostMountFolder = await getHostMountFolder(cliHost, workspace.rootFolderPath, mountWorkspaceGitRoot, output);
+		let buildOs = 'linux';
+		if (buildxPlatform) {
+			const slash1 = buildxPlatform.indexOf('/')
+			if (slash1 !== -1) {
+				const os = buildxPlatform.substring(0, slash1);
+				if (os.toLocaleLowerCase() === 'windows') {
+					buildOs = 'windows';
+				}
+			}
+		}
+
 		if (!workspaceFolder) {
 			const rel = cliHost.path.relative(cliHost.path.dirname(hostMountFolder), workspace.rootFolderPath);
-			workspaceFolder = `/workspaces/${cliHost.platform === 'win32' ? rel.replace(/\\/g, '/') : rel}`;
+			if (buildOs === 'windows') {
+				workspaceFolder = `C:\\workspaces\\${cliHost.platform === 'win32' ? rel : rel.replace(/\//g, '\\')}`;
+			} else {
+				workspaceFolder = `/workspaces/${cliHost.platform === 'win32' ? rel.replace(/\\/g, '/') : rel}`;
+			}
+
 		}
 		if (!('workspaceMount' in config)) {
-			const containerMountFolder = `/workspaces/${cliHost.path.basename(hostMountFolder)}`;
+			let containerMountFolder;
+			if (buildOs === 'windows') {
+				containerMountFolder = `C:\\workspaces\\${cliHost.path.basename(hostMountFolder)}`;
+			} else {
+				containerMountFolder = `/workspaces/${cliHost.path.basename(hostMountFolder)}`;
+			}
 			const cons = cliHost.platform !== 'linux' ? `,consistency=${consistency || 'consistent'}` : ''; // Podman does not tolerate consistency=
 			const srcQuote = hostMountFolder.indexOf(',') !== -1 ? '"' : '';
 			const tgtQuote = containerMountFolder.indexOf(',') !== -1 ? '"' : '';
@@ -418,6 +439,30 @@ export async function createContainerProperties(params: DockerResolverParameters
 	const remoteExec = dockerExecFunction(params, containerId, containerUser);
 	const remotePtyExec = await dockerPtyExecFunction(params, containerId, containerUser, common.loadNativeModule, common.allowInheritTTY);
 	const remoteExecAsRoot = dockerExecFunction(params, containerId, 'root');
+
+	let containerOs = undefined;
+	if (params.buildxPlatform) {
+		const slash1 = params.buildxPlatform.indexOf('/');
+		if (slash1 !== -1) {
+			containerOs = params.buildxPlatform.substring(0, slash1);
+		}
+	}
+	if (!containerOs) {
+		try {
+			const imageRef = (containerInfo.Config && containerInfo.Config.Image) ? containerInfo.Config.Image : containerId;
+			const imgDetails = await inspectDockerImage(params, imageRef, false);
+			if (imgDetails) {
+				containerOs = imgDetails.Os;
+				common.output.write(`Detected existing container image platform: ${imgDetails.Os}/${imgDetails.Architecture}`, LogLevel.Trace);
+			}
+		} catch (err) {
+			common.output.write(`Could not inspect existing container image for platform detection: ${String(err && (err.stack || err.message) || err)}`, LogLevel.Trace);
+		}
+	}
+	if (!containerOs) {
+		containerOs = 'linux';
+		common.output.write(`Defaulting to container platform: ${containerOs}`, LogLevel.Trace);
+	}
 	return getContainerProperties({
 		params: common,
 		createdAt: containerInfo.Created,
@@ -430,6 +475,7 @@ export async function createContainerProperties(params: DockerResolverParameters
 		remotePtyExec,
 		remoteExecAsRoot,
 		rootShellServer,
+		containerOs,
 	});
 }
 

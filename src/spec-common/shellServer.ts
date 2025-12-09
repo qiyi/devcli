@@ -23,8 +23,10 @@ export async function launch(remoteExec: ExecFunction | Exec, output: Log, agent
 	const isWindows = platform === 'win32';
 	const p = isExecFunction ? await remoteExec({
 		env: agentSessionId ? { VSCODE_REMOTE_CONTAINERS_SESSION: agentSessionId } : {},
-		cmd: isWindows ? 'powershell' : '/bin/sh',
-		args: isWindows ? ['-NoProfile', '-Command', '-'] : [],
+		// cmd: isWindows ? 'powershell' : '/bin/sh',
+		cmd: isWindows ? 'cmd' : '/bin/sh',
+		// args: isWindows ? ['-NoProfile', '-Command', 'powershell -NoProfile'] : [],
+		args: isWindows ? ['/Q', '/K'] : [],
 		output,
 	}) : remoteExec;
 	if (!isExecFunction) {
@@ -81,7 +83,8 @@ export async function launch(remoteExec: ExecFunction | Exec, output: Log, agent
 			return Promise.reject({ message: `Shell server terminated (code: ${code}, signal: ${signal})`, code, signal });
 		}
 		if (platform === 'win32') {
-			p.stdin.write(`[Console]::Write('${EOT}'); ( ${cmd} ); [Console]::Write("${EOT}$LastExitCode ${EOT}"); [Console]::Error.Write('${EOT}')\n`);
+			// p.stdin.write(`[Console]::Write('${EOT}'); ( ${cmd} ); [Console]::Write("${EOT}$LastExitCode ${EOT}"); [Console]::Error.Write('${EOT}')\n`);
+			p.stdin.write(`powershell -NoProfile -Command "Write-Host ([char]0x2404) -NoNewline" & ( ${cmd} ) & powershell -NoProfile -Command "Write-Host ([char]0x2404+%ERRORLEVEL%+[char]0x2404) -NoNewline" & powershell -NoProfile -Command "Write-Host ([char]0x2404) -NoNewline" 1>&2\n`);
 		} else {
 			p.stdin.write(`echo -n ${EOT}; ( ${cmd} ); echo -n ${EOT}$?${EOT}; echo -n ${EOT} >&2\n`);
 		}
